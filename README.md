@@ -18,9 +18,9 @@ This writes `board.json`, `data.js`, a copy of `dashboard/` and `screenshots/`, 
 
 ## How it ranks
 
-Model "radar-2": each protocol's implied value is `TVL × peerMultiple × growth × maturity × breadth`, where `peerMultiple` is the median market-cap/TVL of live-token peers in the same category (shrunk toward the global median 0.205, capped at 2.5×). The board covers all 40 watchlist protocols plus every other clean pre-token row; wrapped, staked, bridged, CEX and versioned products are set aside, and live-token protocols appear in a separate Live view. Top of the board: Steakhouse Financial ($1.59B), Sentora Curator ($1.48B), Gauntlet ($950M).
+Model "radar-3": each protocol's implied value is `TVL × peerMultiple × growth × maturity × breadth`, where `peerMultiple` is the median market-cap/TVL of live-token peers in the same category, guarded three ways: every live ratio is winsorized at the snapshot's own 95th percentile (3.62×) before the median is taken, the median is shrunk toward the global median 0.205 with a prior of 5, and a confidence cap of `2.5× · n / (n + 3)` holds down multiples built on few peers — one live peer can never price a category above 0.63×. The board covers all 40 watchlist protocols plus every other clean pre-token row; wrapped, staked, bridged, CEX and versioned products are set aside, and live-token protocols appear in a separate Live view. Top of the board: Steakhouse Financial ($1.49B), Sentora Curator ($1.38B), Gauntlet ($890M).
 
-The dashboard is a sortable, filterable board with a detail view per protocol (model breakdown plus a 6-step farm plan), a model sandbox, and a methodology note. Local gate self-check: 18/18 pass.
+The dashboard is a sortable, filterable board with a detail view per protocol (model breakdown plus a 7-step farm plan), a Peer multiples view that shows every category's multiple inputs, a model sandbox, and a methodology note. Local gate self-check: 19/19 pass (the 18 sealed-gate rows plus a peers-table consistency check).
 
 ---
 
