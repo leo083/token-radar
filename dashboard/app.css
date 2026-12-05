@@ -69,6 +69,7 @@ th .num, td.num { text-align: right; }
 .name .sub, .sub { color: var(--muted); font-size: 12.5px; }
 .pos { color: var(--green); }
 .neg { color: var(--red); }
+.capped { color: var(--amber); }
 .implied { display: flex; align-items: center; gap: 10px; justify-content: flex-end; }
 .bar { width: 72px; height: 6px; background: var(--navy-2); border-radius: 3px; overflow: hidden; flex: none; }
 .bar i { display: block; height: 100%; background: var(--amber); }

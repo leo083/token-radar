@@ -1,6 +1,7 @@
-// Token Radar dashboard (model radar-2). Reads window.RADAR from data.js beside
+// Token Radar dashboard (model radar-3). Reads window.RADAR from data.js beside
 // dashboard/ and renders the ranked board, filters, a per-protocol detail view, the
-// live-token tab and a model sandbox. No network: every value shown is in data.js.
+// live-token tab, the peer-multiples model view and a model sandbox. No network:
+// every value shown is in data.js.
 (function () {
   'use strict';
 
@@ -72,13 +73,17 @@
     return node;
   }
 
-  // ---- hash routing: #/ board, #/protocol/<slug> detail, #/board?category=... filtered
+  // ---- hash routing: #/ board, #/protocol/<slug> detail, #/board?category=... filtered, #/model peer multiples
   function readHash() {
     var raw = window.location.hash.replace(/^#/, '');
     state.selected = null;
     if (raw.indexOf('/protocol/') === 0) {
       state.selected = decodeURIComponent(raw.slice('/protocol/'.length));
       state.tab = 'pre';
+      return;
+    }
+    if (raw.indexOf('/model') === 0) {
+      state.tab = 'peers';
       return;
     }
     if (raw.indexOf('/board') === 0) {
@@ -96,6 +101,8 @@
     var next;
     if (state.selected) {
       next = '#/protocol/' + encodeURIComponent(state.selected);
+    } else if (state.tab === 'peers') {
+      next = '#/model';
     } else {
       var params = new URLSearchParams();
       if (state.q) params.set('q', state.q);
@@ -155,14 +162,17 @@
     ]);
   }
   function lede() {
+    var vals = DATA.rows.map(function (r) { return r.implied_value_usd; }).sort(function (a, b) { return a - b; });
+    var total = vals.reduce(function (a, b) { return a + b; }, 0);
+    var median = vals.length % 2 === 1 ? vals[vals.length >> 1] : (vals[(vals.length >> 1) - 1] + vals[vals.length >> 1]) / 2;
     return h('section', { class: 'lede' }, [
       h('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
       h('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL that records no token. The early radar adds ' + DATA.early_size + ' more pre-token protocols below that floor, ranked by the same model. Implied value is a model estimate, not a price and not a promise of a launch.' }),
       h('div', { class: 'facts' }, [
         h('div', { class: 'fact' }, [h('span', { text: 'Watchlist covered' }), h('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })]),
         h('div', { class: 'fact' }, [h('span', { text: 'Pre-token rows' }), h('b', { text: String(DATA.board_size) })]),
-        h('div', { class: 'fact' }, [h('span', { text: 'Early rows' }), h('b', { text: String(DATA.early_size) })]),
-        h('div', { class: 'fact' }, [h('span', { text: 'Live tokens set aside' }), h('b', { text: String(DATA.live_size) })])
+        h('div', { class: 'fact' }, [h('span', { text: 'Total implied value' }), h('b', { text: fmtUsd(total) })]),
+        h('div', { class: 'fact' }, [h('span', { text: 'Median implied value' }), h('b', { text: fmtUsd(median) })])
       ])
     ]);
   }
@@ -190,15 +200,16 @@
     ]);
     scopeSel.value = state.scope;
     scopeSel.addEventListener('change', function () { state.scope = scopeSel.value; writeHash(); render(); });
-    var pre = h('button', { type: 'button', 'aria-pressed': state.tab === 'pre' ? 'true' : 'false', text: 'Pre-token (' + DATA.board_size + ')', onclick: function () { state.tab = 'pre'; render(); } });
-    var live = h('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token (' + DATA.live.length + ')', onclick: function () { state.tab = 'live'; render(); } });
+    var pre = h('button', { type: 'button', 'aria-pressed': state.tab === 'pre' ? 'true' : 'false', text: 'Pre-token (' + DATA.board_size + ')', onclick: function () { state.tab = 'pre'; writeHash(); render(); } });
+    var live = h('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token (' + DATA.live.length + ')', onclick: function () { state.tab = 'live'; writeHash(); render(); } });
+    var peers = h('button', { type: 'button', 'aria-pressed': state.tab === 'peers' ? 'true' : 'false', text: 'Peer multiples (' + DATA.peers.length + ')', onclick: function () { state.tab = 'peers'; writeHash(); render(); } });
     return h('div', { class: 'controls' }, [
       h('div', { class: 'field' }, [h('label', { for: 'q', text: 'Search' }), search]),
       h('div', { class: 'field' }, [h('label', { for: 'category', text: 'Category' }), catSel]),
       h('div', { class: 'field' }, [h('label', { for: 'chain', text: 'Chain' }), chainSel]),
       h('div', { class: 'field' }, [h('label', { for: 'scope', text: 'Scope' }), scopeSel]),
-      h('div', { class: 'field' }, [h('span', { class: 'lab', text: 'Token status' }), h('div', { class: 'tabs' }, [pre, live])]),
-      h('span', { class: 'count', text: state.tab === 'pre' ? filteredRows().length + ' of ' + DATA.board_size + ' rows shown' : DATA.live.length + ' live-token protocols' })
+      h('div', { class: 'field' }, [h('span', { class: 'lab', text: 'Token status' }), h('div', { class: 'tabs' }, [pre, live, peers])]),
+      h('span', { class: 'count', text: state.tab === 'pre' ? filteredRows().length + ' of ' + DATA.board_size + ' rows shown' : state.tab === 'live' ? DATA.live.length + ' live-token protocols' : DATA.peers.length + ' categories with live-token peers' })
     ]);
   }
   function sortHeader(key, label) {
@@ -296,6 +307,37 @@
       ])
     ])]);
   }
+  function peersTable() {
+    var tbody = h('tbody');
+    DATA.peers.forEach(function (p) {
+      var rowsOnBoard = DATA.rows.filter(function (r) { return (r.category || 'Other') === p.category; }).length;
+      var capped = p.multiple < p.shrunk_multiple - 1e-12;
+      tbody.appendChild(h('tr', null, [
+        h('td', null, [h('b', { text: p.category })]),
+        h('td', { class: 'num', text: String(p.live_count) }),
+        h('td', { class: 'num', text: fmtMult(p.median_ratio) }),
+        h('td', { class: 'num', text: fmtMult(p.shrunk_multiple) }),
+        h('td', { class: 'num', text: fmtMult(p.confidence_cap) }),
+        h('td', { class: 'num' + (capped ? ' capped' : ''), text: fmtMult(p.multiple) + (capped ? ' *' : '') }),
+        h('td', { class: 'num', text: String(rowsOnBoard) })
+      ]));
+    });
+    return h('div', { class: 'panel' }, [h('div', { class: 'table-wrap' }, [
+      h('table', null, [
+        h('caption', { class: 'sub', text: 'Every category’s peer multiple, built from the live-token protocols that already trade. Ratios are winsorized at ' + fmtMult(DATA.winsor_cap) + ' (the snapshot’s 95th percentile of live ratios) before the median is taken; the shrunk multiple is pulled toward the global median ' + MODEL.global_median + ' with a prior of ' + MODEL.shrink_prior + '; the final multiple is the smaller of the shrunk multiple and the confidence cap 2.5x x n / (n + ' + MODEL.confidence_prior + '). * marks a multiple the confidence cap held down. Categories with no live peers price at the global median.' }),
+        h('thead', null, [h('tr', null, [
+          h('th', { scope: 'col', text: 'Category' }),
+          h('th', { scope: 'col', text: 'Live peers' }),
+          h('th', { scope: 'col', text: 'Median mcap/TVL' }),
+          h('th', { scope: 'col', text: 'Shrunk multiple' }),
+          h('th', { scope: 'col', text: 'Confidence cap' }),
+          h('th', { scope: 'col', text: 'Final multiple' }),
+          h('th', { scope: 'col', text: 'Rows on board' })
+        ])]),
+        tbody
+      ])
+    ])]);
+  }
   function detailView() {
     var row = null;
     DATA.rows.forEach(function (r) { if (r.slug === state.selected) row = r; });
@@ -338,7 +380,7 @@
         h('p', { class: 'sub', text: 'The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate from the snapshot record, not a price.' })
       ]),
       h('div', { class: 'detail-sec' }, [
-        h('h3', { text: 'Farm plan — six steps, each with its cost and time' }),
+        h('h3', { text: 'Farm plan — seven steps, each with its cost and time' }),
         h('ol', { class: 'steps' }, steps)
       ])
     ]);
@@ -381,8 +423,9 @@
     return h('section', { class: 'panel method' }, [
       h('h2', { text: 'Methodology — the whole model, in one place' }),
       h('div', { class: 'formula', text: 'implied = round( tvl_usd x peerMultiple(category) x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x (1 + ' + m.breadth_weight + ' x min(chains - 1, ' + m.breadth_max_extra + ')) )' }),
+      h('div', { class: 'formula', text: 'peerMultiple(category) = min( shrunk median, ' + m.multiple_cap + 'x x n / (n + ' + m.confidence_prior + '), ' + m.multiple_cap + 'x ), median over live ratios winsorized at ' + fmtMult(DATA.winsor_cap) + ', shrunk toward ' + m.global_median + ' with a prior of ' + m.shrink_prior + ' protocols' }),
       h('ul', null, [
-        h('li', { text: 'Peer multiple: the median market-cap/TVL of live-token protocols in the same category, shrunk toward the global median ' + m.global_median + ' with a prior of ' + m.shrink_prior + ' protocols, and capped at ' + m.multiple_cap + 'x. A category with no live peers uses the global median.' }),
+        h('li', { text: 'Peer multiple, in three guarded steps. First, every live market-cap/TVL ratio is winsorized at ' + fmtMult(DATA.winsor_cap) + ' — the snapshot’s own 95th percentile of live ratios — so one protocol with $7M of TVL and a $2.6B market cap cannot drag its whole category to the ceiling. Second, the category median is shrunk toward the global median ' + m.global_median + ' with a prior of ' + m.shrink_prior + ' protocols, so thin categories stay close to the typical live protocol. Third, a confidence cap of ' + m.multiple_cap + 'x x n / (n + ' + m.confidence_prior + ') holds down multiples built on few peers: one live peer can never price a category above ' + fmtMult(m.multiple_cap * 1 / (1 + m.confidence_prior)) + '. A category with no live peers uses the global median. The full per-category table is on the Peer multiples tab.' }),
         h('li', { text: 'Age is the time since the protocol was first listed; a protocol with no listing date is scored at ' + m.unknown_age_days + ' days. Older with no token scores higher, up to three years.' }),
         h('li', { text: 'The board ranks every rankable pre-token protocol: the ' + DATA.watchlist_size + ' on the watchlist plus ' + DATA.early_size + ' early ones below the floor. ' + DATA.set_aside_size + ' pre-token protocols are set aside as exchanges, versioned pools or wrapped / staked / bridged products, and live-token protocols are shown separately with their market caps.' }),
         h('li', { text: '“Records no token” means the snapshot carries no market cap, CoinGecko id or symbol for the protocol. It is a statement about the record, not a claim that no token exists.' }),
@@ -397,8 +440,7 @@
     shell.appendChild(header());
     shell.appendChild(lede());
     shell.appendChild(controls());
-    if (state.selected) shell.appendChild(detailView());
-    shell.appendChild(state.tab === 'pre' ? boardTable() : liveTable());
+    shell.appendChild(state.selected ? detailView() : state.tab === 'pre' ? boardTable() : state.tab === 'live' ? liveTable() : peersTable());
     if (state.tab === 'pre') shell.appendChild(sandbox());
     shell.appendChild(method());
     shell.appendChild(h('p', { class: 'foot', text: 'Snapshot ' + DATA.as_of + ' · ' + DATA.source + ' · Token Radar, model ' + DATA.model_version + '. Implied values are model estimates, not investment advice.' }));
