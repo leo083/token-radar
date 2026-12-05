@@ -1,0 +1,27 @@
+# token-radar
+
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/leo083/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/leo083/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
+A token launch radar: a Node 22 program that reads a sealed DefiLlama protocol snapshot (758 protocols, as of 2026-11-14), ranks the 198 rankable pre-token protocols by implied launch value, and writes a static dashboard with a farm plan for every row.
+
+## Run it
+
+Requires Node 22 or newer. The snapshot is the sealed `snapshot.json` from the competition kit (not shipped in this repository).
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input /path/to/snapshot.json
+```
+
+This writes `board.json`, `data.js`, a copy of `dashboard/` and `screenshots/`, and `dossier.json` into `out/`. Two runs write byte-identical output.
+
+## How it ranks
+
+Model "radar-2": each protocol's implied value is `TVL × peerMultiple × growth × maturity × breadth`, where `peerMultiple` is the median market-cap/TVL of live-token peers in the same category (shrunk toward the global median 0.205, capped at 2.5×). The board covers all 40 watchlist protocols plus every other clean pre-token row; wrapped, staked, bridged, CEX and versioned products are set aside, and live-token protocols appear in a separate Live view. Top of the board: Steakhouse Financial ($1.59B), Sentora Curator ($1.48B), Gauntlet ($950M).
+
+The dashboard is a sortable, filterable board with a detail view per protocol (model breakdown plus a 6-step farm plan), a model sandbox, and a methodology note. Local gate self-check: 18/18 pass.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
