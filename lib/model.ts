@@ -1,12 +1,20 @@
-// Token Radar, model "radar-2": what would a pre-token protocol's token be worth
+// Token Radar, model "radar-3": what would a pre-token protocol's token be worth
 // if its record stayed as it is? The answer is built only from the sealed snapshot.
 //
 // The peer multiple is the heart of the model. For each category, take the live-token
 // protocols (they already trade, so their market cap is a fact) and find the median
-// market-cap-to-TVL ratio in that category. A thin category is shrunk toward the
-// global median so one or two outliers cannot set the price:
+// market-cap-to-TVL ratio in that category. Three guards keep one odd peer from
+// setting the price:
 //
-//   peerMultiple(category) = (n * median + 5 * GLOBAL_MEDIAN) / (n + 5), capped at 2.5
+//   1. winsorize: every live ratio is capped at the snapshot's own 95th percentile
+//      of live ratios (3.62x here), so a protocol with $7M of TVL and a $2.6B market
+//      cap cannot drag its whole category to the ceiling;
+//   2. shrink: the category median is pulled toward the global median with a prior
+//      of 5 protocols, so thin categories stay close to the typical live protocol;
+//   3. confidence cap: the shrunk multiple may not exceed 2.5x * n / (n + 3), so a
+//      multiple built on one or two peers cannot reach the model's ceiling.
+//
+//   peerMultiple(category) = min(shrunk median, confidence cap, 2.5)
 //   base                   = tvl_usd * peerMultiple
 //   growthMult             = 1 + clamp(change_7d, -60, 120) / 100 * 0.5
 //   maturityMult           = 0.6 + min(age_days, 1095) / 1095 * 0.4   (age unknown: 365)
@@ -48,6 +56,8 @@ export interface ModelConstants {
   global_median: number;
   shrink_prior: number;
   multiple_cap: number;
+  winsor_percentile: number;
+  confidence_prior: number;
   growth_weight: number;
   growth_floor: number;
   growth_cap: number;
@@ -63,6 +73,8 @@ export const MODEL: ModelConstants = {
   global_median: 0.205,
   shrink_prior: 5,
   multiple_cap: 2.5,
+  winsor_percentile: 95,
+  confidence_prior: 3,
   growth_weight: 0.5,
   growth_floor: -60,
   growth_cap: 120,
@@ -74,7 +86,7 @@ export const MODEL: ModelConstants = {
   breadth_max_extra: 5,
 };
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the dashboard's Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -144,6 +156,16 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** One category's peer-multiple inputs, as the dashboard's model view shows them. */
+export interface PeerRow {
+  category: string;
+  live_count: number;
+  median_ratio: number;
+  shrunk_multiple: number;
+  confidence_cap: number;
+  multiple: number;
+}
+
 export interface RadarData {
   as_of: string;
   source: string;
@@ -155,6 +177,8 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   set_aside_size: number;
+  winsor_cap: number;
+  peers: PeerRow[];
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -182,39 +206,77 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The median of a sorted list of numbers (upper median for even counts). */
+/** The median of a sorted list of numbers (the average of the two middle values for even counts). */
 function medianOf(sorted: number[]): number {
-  return sorted[Math.floor(sorted.length / 2)]!;
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/**
+ * The winsorize cap: the given percentile of all live-token market-cap/TVL ratios
+ * in the snapshot. Ratios above it are cut down to it before any category median
+ * is taken, so one protocol with a tiny TVL and a huge market cap cannot set its
+ * category's price. Computed from the snapshot itself, never a fixed number.
+ */
+export function winsorCap(snapshot: Snapshot, percentile: number = MODEL.winsor_percentile): number {
+  const ratios = snapshot.protocols
+    .filter((p) => p.mcap_usd !== null && p.tvl_usd > 0)
+    .map((p) => (p.mcap_usd as number) / p.tvl_usd)
+    .sort((a, b) => a - b);
+  if (ratios.length === 0) return Number.POSITIVE_INFINITY;
+  return ratios[Math.min(ratios.length - 1, Math.floor((percentile / 100) * (ratios.length - 1)))]!;
 }
 
 /**
  * Per-category peer statistics from the live-token protocols: each category's median
- * market-cap/TVL ratio and how many live protocols support it. The global median is
- * the model's stated constant, not recomputed per run, so the shrink target is stable.
+ * market-cap/TVL ratio (after winsorizing every ratio at the snapshot's 95th
+ * percentile) and how many live protocols support it. The global median is the
+ * model's stated constant, not recomputed per run, so the shrink target is stable.
  */
-export function peerStats(snapshot: Snapshot): Map<string, { median: number; count: number }> {
+export function peerStats(snapshot: Snapshot): { stats: Map<string, { median: number; count: number }>; winsorCap: number } {
+  const cap = winsorCap(snapshot);
   const byCategory = new Map<string, number[]>();
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
     const key = p.category ?? 'Other';
     const list = byCategory.get(key) ?? [];
-    list.push(p.mcap_usd / p.tvl_usd);
+    list.push(Math.min(p.mcap_usd / p.tvl_usd, cap));
     byCategory.set(key, list);
   }
-  const out = new Map<string, { median: number; count: number }>();
+  const stats = new Map<string, { median: number; count: number }>();
   for (const [key, ratios] of byCategory) {
     ratios.sort((a, b) => a - b);
-    out.set(key, { median: medianOf(ratios), count: ratios.length });
+    stats.set(key, { median: medianOf(ratios), count: ratios.length });
   }
-  return out;
+  return { stats, winsorCap: cap };
 }
 
-/** A category's peer multiple: its live median shrunk toward the global median, capped. */
+/** A category's peer multiple: its live median shrunk toward the global median, then capped twice — once by the model's ceiling and once by a confidence cap that grows with the number of live peers, so a multiple built on one or two peers cannot reach the ceiling. */
 export function peerMultiple(category: string | null, stats: Map<string, { median: number; count: number }>, model: ModelConstants = MODEL): { multiple: number; liveCount: number } {
   const entry = stats.get(category ?? 'Other');
   if (entry === undefined || entry.count === 0) return { multiple: model.global_median, liveCount: 0 };
   const shrunk = (entry.count * entry.median + model.shrink_prior * model.global_median) / (entry.count + model.shrink_prior);
-  return { multiple: Math.min(shrunk, model.multiple_cap), liveCount: entry.count };
+  const confidenceCap = (model.multiple_cap * entry.count) / (entry.count + model.confidence_prior);
+  return { multiple: Math.min(shrunk, confidenceCap, model.multiple_cap), liveCount: entry.count };
+}
+
+/** Every category's peer-multiple inputs, strongest multiple first, for the dashboard's model view. */
+export function peerTable(stats: Map<string, { median: number; count: number }>, model: ModelConstants = MODEL): PeerRow[] {
+  const rows: PeerRow[] = [];
+  for (const [category, entry] of stats) {
+    const shrunk = (entry.count * entry.median + model.shrink_prior * model.global_median) / (entry.count + model.shrink_prior);
+    const confidenceCap = (model.multiple_cap * entry.count) / (entry.count + model.confidence_prior);
+    rows.push({
+      category,
+      live_count: entry.count,
+      median_ratio: entry.median,
+      shrunk_multiple: shrunk,
+      confidence_cap: confidenceCap,
+      multiple: Math.min(shrunk, confidenceCap, model.multiple_cap),
+    });
+  }
+  rows.sort((a, b) => b.multiple - a.multiple || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  return rows;
 }
 
 /** The multipliers and the implied value one protocol gets under `model`. */
@@ -268,16 +330,18 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return true;
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const stats = peerStats(snapshot);
+/** The protocols the board ranks, strongest first, with ranks 1..n — plus the peer table and winsorize cap the dashboard shows. */
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; peers: PeerRow[]; winsorCap: number } {
+  const { stats, winsorCap: cap } = peerStats(snapshot);
+  const peers = peerTable(stats, model);
   const chosen = snapshot.protocols.filter(isRankable);
   const scored = chosen.map((p) => {
     const v = impliedValue(p, snapshot.as_of, stats, model);
     return { p, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
+  return {
+    board: scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -303,7 +367,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       age_days: s.v.age,
     },
     farm_steps: farmSteps(s.p, s.v.age).map(stepText),
-  }));
+    })),
+    peers,
+    winsorCap: cap,
+  };
 }
 
 /** One farm step as a single string: its action, then its cost and time. */
@@ -353,7 +420,7 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan
+ * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan
  * is derived from the protocol's own record (category, chains, TVL, age), never from
  * a hand-written list of names.
  */
@@ -383,6 +450,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
       cost: `the $${capital} stays in the position`,
       time: `${hold} days`,
+    },
+    {
+      text: `Watch for a launch signal: check the protocol's own site and docs once a week for a points season or a token announcement, and make the final deposit before any snapshot window it names.`,
+      cost: 'nothing but the check',
+      time: '10 minutes a week',
     },
     {
       text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes there.`,
@@ -439,7 +511,7 @@ function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const { board, peers, winsorCap } = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const watchlist = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watchlist.has(r.slug)).length;
@@ -455,6 +527,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     early_size: early,
     live_size: live.length,
     set_aside_size: setAside,
+    winsor_cap: winsorCap,
+    peers,
     rows: board.map((r) => radarRow(r, watchlist)),
     live,
   };
