@@ -1,4 +1,4 @@
-// Token Radar, model "radar-3" (Node 22+, standard library only, deterministic, no network).
+// Token Radar, model "radar-4" (Node 22+, standard library only, deterministic, no network).
 //
 // Reads the sealed snapshot, scores every rankable pre-token protocol with the model
 // in lib/model.ts, and writes the entry's outputs:
