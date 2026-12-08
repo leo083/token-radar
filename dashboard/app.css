@@ -79,6 +79,17 @@ th .num, td.num { text-align: right; }
 .empty { padding: 28px 20px; text-align: center; }
 .empty h2 { margin: 0 0 6px; font-size: 18px; }
 .empty p { margin: 0 0 14px; color: var(--muted); }
+/* Top 10 chart */
+.top10 { padding: 16px 20px 18px; }
+.top10 h2 { margin: 0 0 2px; font-size: 17px; }
+.top10 > p { margin: 0 0 12px; }
+.top10-row { display: flex; align-items: center; gap: 12px; padding: 8px 4px; border-top: 1px solid var(--line); cursor: pointer; }
+.top10-row:hover { background: var(--panel-2); }
+.top10-rank { width: 26px; flex: none; color: var(--muted); }
+.top10-name { width: 220px; flex: none; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top10-bar { flex: 1; height: 8px; background: var(--navy-2); border-radius: 4px; overflow: hidden; }
+.top10-bar i { display: block; height: 100%; background: var(--amber); }
+.top10-value { width: 110px; flex: none; }
 /* Detail view */
 .detail { margin: 0 0 16px; padding: 0; }
 .detail-head { display: flex; justify-content: space-between; gap: 16px; padding: 18px 20px 0; }
