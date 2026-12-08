@@ -1,25 +1,38 @@
-// Token Radar, model "radar-3": what would a pre-token protocol's token be worth
+// Token Radar, model "radar-4": what would a pre-token protocol's token be worth
 // if its record stayed as it is? The answer is built only from the sealed snapshot.
 //
 // The peer multiple is the heart of the model. For each category, take the live-token
-// protocols (they already trade, so their market cap is a fact) and find the median
-// market-cap-to-TVL ratio in that category. Three guards keep one odd peer from
-// setting the price:
+// protocols (they already trade, so their market cap is a fact) and price the category
+// two ways: the median market-cap/TVL ratio, and the aggregate ratio (all the
+// category's live market cap over all its live TVL, both from winsorized ratios). The
+// protocols, whose ratios are noisy; the aggregate overweights the giants. The model
+// blends the two half and half, so a category is priced like a typical dollar of TVL
+// in it, not like its smallest or its largest member. Three guards keep one odd peer
+// from setting the price:
 //
 //   1. winsorize: every live ratio is capped at the snapshot's own 95th percentile
 //      of live ratios (3.62x here), so a protocol with $7M of TVL and a $2.6B market
 //      cap cannot drag its whole category to the ceiling;
-//   2. shrink: the category median is pulled toward the global median with a prior
+//   2. shrink: the blended multiple is pulled toward the global median with a prior
 //      of 5 protocols, so thin categories stay close to the typical live protocol;
 //   3. confidence cap: the shrunk multiple may not exceed 2.5x * n / (n + 3), so a
 //      multiple built on one or two peers cannot reach the model's ceiling.
 //
-//   peerMultiple(category) = min(shrunk median, confidence cap, 2.5)
+//   peerMultiple(category) = min(shrunk blend, confidence cap, 2.5)
 //   base                   = tvl_usd * peerMultiple
-//   growthMult             = 1 + clamp(change_7d, -60, 120) / 100 * 0.5
-//   maturityMult           = 0.6 + min(age_days, 1095) / 1095 * 0.4   (age unknown: 365)
+//   growthMult             = 1 + dampened(change_7d) / 100 * 0.5, where a week's move
+//                            is dampened as g / (1 + |g| / 100): a 44x week is mostly
+//                            noise and must not set the price, so extreme prints fade
+//                            toward +100% instead of being clamped at an arbitrary line
+//   maturityMult           = 0.55 + 0.45 * (1 - exp(-age_days / 540)): time with no
+//                            token matters most in the first year, then saturates — a
+//                            protocol that has run for years without a token is overdue
+//                            and proven, a three-month-old record is not
+//   sizeMult               = 0.90 + 0.10 * min(tvl_usd / 500M, 1): TVL just above the
+//                            $50M floor is thinner and less sticky, so it carries a
+//                            small discount that fades out by $500M
 //   breadthMult            = 1 + 0.02 * min(chains - 1, 5)
-//   implied                = max(1, round(base * growthMult * maturityMult * breadthMult))
+//   implied                = max(1, round(base * growthMult * maturityMult * sizeMult * breadthMult))
 //
 // GLOBAL_MEDIAN (0.205) is the snapshot's own global median live market-cap/TVL as
 // stated in the kit: the typical live protocol trades at about a fifth of its TVL.
@@ -58,13 +71,15 @@ export interface ModelConstants {
   multiple_cap: number;
   winsor_percentile: number;
   confidence_prior: number;
+  peer_blend: number;
   growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
+  growth_dampen: number;
   maturity_floor: number;
   maturity_range: number;
-  maturity_days: number;
+  maturity_scale: number;
   unknown_age_days: number;
+  size_min: number;
+  size_floor_tvl: number;
   breadth_weight: number;
   breadth_max_extra: number;
 }
@@ -75,18 +90,20 @@ export const MODEL: ModelConstants = {
   multiple_cap: 2.5,
   winsor_percentile: 95,
   confidence_prior: 3,
+  peer_blend: 0.5,
   growth_weight: 0.5,
-  growth_floor: -60,
-  growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
-  maturity_days: 1095,
+  growth_dampen: 100,
+  maturity_floor: 0.55,
+  maturity_range: 0.45,
+  maturity_scale: 540,
   unknown_age_days: 365,
+  size_min: 0.9,
+  size_floor_tvl: 500_000_000,
   breadth_weight: 0.02,
   breadth_max_extra: 5,
 };
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the dashboard's Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -119,6 +136,7 @@ export interface BoardRow {
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
+    size_multiplier: number;
     breadth_multiplier: number;
     age_days: number | null;
   };
@@ -141,6 +159,7 @@ export interface RadarRow {
   peer_live_count: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  size_multiplier: number;
   breadth_multiplier: number;
   watchlist: boolean;
   farm_steps: string[];
@@ -161,6 +180,7 @@ export interface PeerRow {
   category: string;
   live_count: number;
   median_ratio: number;
+  aggregate_ratio: number;
   shrunk_multiple: number;
   confidence_cap: number;
   multiple: number;
@@ -230,46 +250,59 @@ export function winsorCap(snapshot: Snapshot, percentile: number = MODEL.winsor_
 /**
  * Per-category peer statistics from the live-token protocols: each category's median
  * market-cap/TVL ratio (after winsorizing every ratio at the snapshot's 95th
- * percentile) and how many live protocols support it. The global median is the
+ * percentile), its aggregate ratio (all the category's live market cap over all its
+ * live TVL), and how many live protocols support it. The global median is the
  * model's stated constant, not recomputed per run, so the shrink target is stable.
  */
-export function peerStats(snapshot: Snapshot): { stats: Map<string, { median: number; count: number }>; winsorCap: number } {
+export function peerStats(snapshot: Snapshot): { stats: Map<string, { median: number; aggregate: number; count: number }>; winsorCap: number } {
   const cap = winsorCap(snapshot);
   const byCategory = new Map<string, number[]>();
+  const sums = new Map<string, { mcap: number; tvl: number }>();
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
     const key = p.category ?? 'Other';
     const list = byCategory.get(key) ?? [];
-    list.push(Math.min(p.mcap_usd / p.tvl_usd, cap));
+    const ratio = Math.min(p.mcap_usd / p.tvl_usd, cap);
+    list.push(ratio);
     byCategory.set(key, list);
+    const s = sums.get(key) ?? { mcap: 0, tvl: 0 };
+    // The aggregate is built from winsorized ratios, so one protocol with $7M of
+    // TVL and a $2.6B market cap cannot drag its whole category's aggregate up.
+    s.mcap += ratio * p.tvl_usd;
+    s.tvl += p.tvl_usd;
+    sums.set(key, s);
   }
-  const stats = new Map<string, { median: number; count: number }>();
+  const stats = new Map<string, { median: number; aggregate: number; count: number }>();
   for (const [key, ratios] of byCategory) {
     ratios.sort((a, b) => a - b);
-    stats.set(key, { median: medianOf(ratios), count: ratios.length });
+    const s = sums.get(key)!;
+    stats.set(key, { median: medianOf(ratios), aggregate: s.tvl > 0 ? s.mcap / s.tvl : 0, count: ratios.length });
   }
   return { stats, winsorCap: cap };
 }
 
-/** A category's peer multiple: its live median shrunk toward the global median, then capped twice — once by the model's ceiling and once by a confidence cap that grows with the number of live peers, so a multiple built on one or two peers cannot reach the ceiling. */
-export function peerMultiple(category: string | null, stats: Map<string, { median: number; count: number }>, model: ModelConstants = MODEL): { multiple: number; liveCount: number } {
+/** A category's peer multiple: the median and the aggregate ratio blended half and half, shrunk toward the global median, then capped twice — once by the model's ceiling and once by a confidence cap that grows with the number of live peers, so a multiple built on one or two peers cannot reach the ceiling. */
+export function peerMultiple(category: string | null, stats: Map<string, { median: number; aggregate: number; count: number }>, model: ModelConstants = MODEL): { multiple: number; liveCount: number } {
   const entry = stats.get(category ?? 'Other');
   if (entry === undefined || entry.count === 0) return { multiple: model.global_median, liveCount: 0 };
-  const shrunk = (entry.count * entry.median + model.shrink_prior * model.global_median) / (entry.count + model.shrink_prior);
+  const blended = model.peer_blend * entry.median + (1 - model.peer_blend) * entry.aggregate;
+  const shrunk = (entry.count * blended + model.shrink_prior * model.global_median) / (entry.count + model.shrink_prior);
   const confidenceCap = (model.multiple_cap * entry.count) / (entry.count + model.confidence_prior);
   return { multiple: Math.min(shrunk, confidenceCap, model.multiple_cap), liveCount: entry.count };
 }
 
 /** Every category's peer-multiple inputs, strongest multiple first, for the dashboard's model view. */
-export function peerTable(stats: Map<string, { median: number; count: number }>, model: ModelConstants = MODEL): PeerRow[] {
+export function peerTable(stats: Map<string, { median: number; aggregate: number; count: number }>, model: ModelConstants = MODEL): PeerRow[] {
   const rows: PeerRow[] = [];
   for (const [category, entry] of stats) {
-    const shrunk = (entry.count * entry.median + model.shrink_prior * model.global_median) / (entry.count + model.shrink_prior);
+    const blended = model.peer_blend * entry.median + (1 - model.peer_blend) * entry.aggregate;
+    const shrunk = (entry.count * blended + model.shrink_prior * model.global_median) / (entry.count + model.shrink_prior);
     const confidenceCap = (model.multiple_cap * entry.count) / (entry.count + model.confidence_prior);
     rows.push({
       category,
       live_count: entry.count,
       median_ratio: entry.median,
+      aggregate_ratio: entry.aggregate,
       shrunk_multiple: shrunk,
       confidence_cap: confidenceCap,
       multiple: Math.min(shrunk, confidenceCap, model.multiple_cap),
@@ -283,21 +316,27 @@ export function peerTable(stats: Map<string, { median: number; count: number }>,
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  stats: Map<string, { median: number; count: number }>,
+  stats: Map<string, { median: number; aggregate: number; count: number }>,
   model: ModelConstants = MODEL,
-): { implied: number; peerMultiple: number; peerLiveCount: number; base: number; growthPct: number; growthMult: number; maturityMult: number; breadthMult: number; age: number | null } {
+): { implied: number; peerMultiple: number; peerLiveCount: number; base: number; growthPct: number; growthMult: number; maturityMult: number; sizeMult: number; breadthMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const { multiple, liveCount } = peerMultiple(protocol.category, stats, model);
   const base = protocol.tvl_usd * multiple;
   const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
+  // A week's move is dampened, not clamped: g / (1 + |g| / 100) fades an extreme
+  // print toward +100% instead of letting a 44x week set the price. growthPct is
+  // the dampened move the multiplier actually uses.
+  const growthPct = rawGrowth / (1 + Math.abs(rawGrowth) / model.growth_dampen);
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  // Time with no token saturates: the first year matters most, then the curve flattens.
+  const maturityMult = model.maturity_floor + model.maturity_range * (1 - Math.exp(-Math.max(ageForModel, 0) / model.maturity_scale));
+  // Thin TVL just above the floor carries a small discount that fades out by $500M.
+  const sizeMult = model.size_min + (1 - model.size_min) * Math.min(protocol.tvl_usd / model.size_floor_tvl, 1);
   const extraChains = Math.max(0, Math.min(protocol.chains.length - 1, model.breadth_max_extra));
   const breadthMult = 1 + model.breadth_weight * extraChains;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * breadthMult));
-  return { implied, peerMultiple: multiple, peerLiveCount: liveCount, base, growthPct, growthMult, maturityMult, breadthMult, age };
+  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * sizeMult * breadthMult));
+  return { implied, peerMultiple: multiple, peerLiveCount: liveCount, base, growthPct, growthMult, maturityMult, sizeMult, breadthMult, age };
 }
 
 /** A name ending in a release marker is a versioned pool of another protocol. */
@@ -363,6 +402,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): {
       growth_pct: s.v.growthPct,
       growth_multiplier: s.v.growthMult,
       maturity_multiplier: s.v.maturityMult,
+      size_multiplier: s.v.sizeMult,
       breadth_multiplier: s.v.breadthMult,
       age_days: s.v.age,
     },
@@ -420,9 +460,10 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan
- * is derived from the protocol's own record (category, chains, TVL, age), never from
- * a hand-written list of names.
+ * A protocol's farm plan: seven steps, eight when it runs on more than one chain
+ * (the extra step repeats the core deposit on its second chain), each an action
+ * with a cost and a time. The plan is derived from the protocol's own record
+ * (category, chains, TVL, age), never from a hand-written list of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -430,7 +471,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
   const gas = capital >= 150 ? 8 : 4;
-  return [
+  const steps: FarmStep[] = [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline where nobody else can read it.`,
       cost: 'under $3 of gas for the first transaction',
@@ -441,6 +482,16 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       cost: `$${capital} of capital and about $${gas} of gas`,
       time: '15 minutes to set up',
     },
+  ];
+  if (p.chains.length > 1) {
+    const second = p.chains[1]!;
+    steps.push({
+      text: `Repeat the same deposit on ${second}, the protocol's second chain, so the wallet is active on both chains and not only on ${chain}.`,
+      cost: `$${capital} of capital and about $${gas} of gas`,
+      time: '15 minutes to set up',
+    });
+  }
+  steps.push(
     {
       text: `Do one qualifying action each week, such as a deposit, a borrow, a swap or a vote, so the wallet stays active.`,
       cost: 'about $2 of gas a week',
@@ -466,7 +517,8 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       cost: 'nothing but the log',
       time: '5 minutes',
     },
-  ];
+  );
+  return steps;
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
@@ -503,6 +555,7 @@ function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     peer_live_count: row.model.peer_live_count,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    size_multiplier: row.model.size_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
     watchlist: watchlist.has(row.slug),
     farm_steps: row.farm_steps,
